@@ -1,0 +1,21 @@
+<html>
+<head></head>
+<body>
+<textarea id="testbox" rows="1" cols="10"></textarea>
+<button type="button" onclick="test()">test</button>
+<script>
+function test(){
+    m = document.getElementByUd("testbox").body;
+        fetch("localhost:67/move",{
+            method: "POST",
+            body: JSON.stringify({
+            move: m
+            }),
+            headers: {
+                "Content-type": "application/json; charset=UTF-8"  
+            }
+        });
+    }
+</script>
+<body>
+</html>
