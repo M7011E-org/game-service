@@ -4,62 +4,16 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"sync"
 
 	"encoding/json"
 
-	"github.com/corentings/chess/v2"
+	"github.com/M7011E-org/game-service/game"
 	"github.com/gorilla/websocket"
 )
-type Player struct {
-	username string
-}
-func NewPlayer(user string) *Player {
-	if(!authorized(user)) {
-		return nil;
-	}
-	p := Player{
-		username: user,
-	}
-	return &p;
-}
-func authorized(user string) bool{
-	return true;
-}
-type Kubechess struct {
-	mu sync.Mutex
-	white *Player
-	black *Player
-	game *chess.Game
-}
-func NewKubeChess() *Kubechess {
-	k := Kubechess{
-		game: chess.NewGame(),
-	}
-	return &k;
-}
-
-func (c Kubechess) move(s string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-}
-
-func (c Kubechess) gameStatus() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-}
 
 type ServerStatus struct
 {
 	running string //starting, ready, running, closed
-}
-
-type GameStatus struct
-{
-	turn string
-	lastMove string
 }
 
 type Config struct
@@ -67,7 +21,7 @@ type Config struct
 	port int64
 }
 
-var kchess Kubechess;
+var kchess game.Kubechess;
 
 
 /* TODO
@@ -78,7 +32,7 @@ add config? (port, path to other services, etc.)
 var serverStatus ServerStatus
 
 func main() {
-	kchess = NewKubeChess()
+	kchess = game.NewKubeChess()
 	serverStatus.running = "starting"
 	http.HandleFunc("/",metaHandler);
 	http.HandleFunc("/ws",wsHandler)
