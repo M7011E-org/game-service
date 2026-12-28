@@ -1,146 +1,129 @@
 package main
+
 import (
-	"net/http"
-	"fmt"
-	"log"
-	"os"
-
+	"context"
+	_ "embed"
 	"encoding/json"
+	"errors"
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
 
-	"github.com/M7011E-org/game-service/game"
-	"github.com/gorilla/websocket"
+	"github.com/M7011E-org/game-service/server"
 )
 
-type ServerStatus struct
-{
-	running string //starting, ready, running, closed
+//go:embed form.html
+var formHTML []byte
+
+type Config struct {
+	Addr     string
+	TokenTTL time.Duration
 }
 
-type Config struct
-{
-	port int64
+type ServerStatus struct {
+	mu      sync.RWMutex
+	running string // starting, running, closed
 }
 
-var kchess game.Kubechess;
+func (s *ServerStatus) set(status string) {
+	s.mu.Lock()
+	s.running = status
+	s.mu.Unlock()
+	log.Printf("server status: %s", status)
+}
 
+func (s *ServerStatus) get() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.running
+}
 
-/* TODO
-add config? (port, path to other services, etc.)
-
-*/
-
-var serverStatus ServerStatus
+type statusResponse struct {
+	Status string `json:"status"`
+}
 
 func main() {
-	kchess = game.NewKubeChess()
-	serverStatus.running = "starting"
-	http.HandleFunc("/",metaHandler);
-	http.HandleFunc("/ws",wsHandler)
-	http.HandleFunc("/status",statusHandler);
-	http.HandleFunc("/reset", resetHandler);
-	http.HandleFunc("/move", moveHandler);
-	log.Fatal(http.ListenAndServe(":67", nil));
+	cfg := parseConfig()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, cfg); err != nil {
+		log.Fatal(err)
+	}
 }
 
-func metaHandler(w http.ResponseWriter, r *http.Request) {
-	b, err := os.ReadFile("form.html")
-	b = string(b);
-	fmt.Fprint(w,b)
+func parseConfig() Config {
+	var cfg Config
+	flag.StringVar(&cfg.Addr, "addr", ":8080", "address to listen on")
+	flag.DurationVar(&cfg.TokenTTL, "token-ttl", 60*time.Second, "unused join token lifetime")
+	flag.Parse()
+	return cfg
 }
 
-var upgrader = websocket.Upgrader{
-    ReadBufferSize:  1024,
-    WriteBufferSize: 1024,
-}
+func run(ctx context.Context, cfg Config) error {
+	status := &ServerStatus{}
+	status.set("starting")
 
-func wsHandler(w http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(w, r, nil)
-    if err != nil {
-        log.Println(err)
-        return
-    }
-	defer conn.close()
-	for {
-		mtype, m, err := conn.ReadMessage()
-		if err != nil {
-        	log.Println(err)
-        	break
-    	}
-		sendMType := websocket.TextMessage
-		sendM := "Message"
-		if mtype == websocket.TextMessage {
+	api := server.NewHandler(cfg.TokenTTL)
+	mux := http.NewServeMux()
+	mux.Handle("/games", api)
+	mux.Handle("/ws", api)
+	mux.Handle("/healthz", api)
+	mux.HandleFunc("GET /status", statusHandler(status))
+	mux.HandleFunc("/", metaHandler)
 
+	listener, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return err
+	}
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(listener)
+	}()
+	status.set("running")
+	log.Printf("listening on %s", listener.Addr())
+
+	select {
+	case err := <-errCh:
+		status.set("closed")
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
 		}
-		//make reply
-		err := conn.WriteMessage(sendMType, sendM)
-		if err != nil {
-			log.Println(err)
-			break
+		return err
+	case <-ctx.Done():
+		status.set("closed")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+			return err
 		}
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
 }
 
-type MessageFromClient struct {
-	Move string
-	Request string
-}
-type MessageToClient struct {
-	Err string
-	MoveErr string
+func metaHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(formHTML)
 }
 
-func handleWSMessage(m string) {
-	sendMType := websocket.TextMessage
-	sendM := ""
-	var decodedMessage MessageFromClient
-	decodedMessage.PlayTurn = ""
-	decodedMessage.Request = ""
-	err := json.Unmarshal(m, &decodedMessage)
-	if Move != "" {
-
+func statusHandler(status *ServerStatus) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(statusResponse{Status: status.get()})
 	}
-	switch Request 
-	{
-	case "board":
-		//sendM := kchess.game....
-	case "status":
-		sendM := kchess.gameStatus
-	default:
-	}
-	return sendMType, sendM
-}
-
-
-
-//reset server, check admin auth
-func resetHandler(w http.ResponseWriter, r *http.Request) {
-
-}
-
-//get game status
-func statusHandler(w http.ResponseWriter, r *http.Request) {
-	//json running: true/false, other info
-}
-
-//get most recent move
-//lastMoveHandler()?
-func moveHandler(w http.ResponseWriter, r *http.Request) {
-	b := "valid"
-	if(false) { //illegal move
-		b = "illegal"
-	}
-	if(false) { //not your turn
-		b = "unable"
-	}
-	if(false){
-
-	}
-
-	move := "a move";
-	b = r.Header.Values;
-	/*err := kchess.move(move);
-	if(err != nil) {
-		b = "game error"
-	}*/
-	fmt.Fprint(w,b);
 }

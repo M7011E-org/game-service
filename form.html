@@ -1,21 +1,173 @@
-<html>
-<head></head>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>game-service test</title>
+  <style>
+    body { font-family: sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+    label { display: inline-block; margin: 0.5rem 0.5rem 0.5rem 0; }
+    input { padding: 0.3rem; }
+    button { padding: 0.3rem 0.8rem; }
+    pre { background: #eee; padding: 0.75rem; min-height: 8rem; overflow: auto; }
+    #credentials { min-height: 3rem; }
+  </style>
+</head>
 <body>
-<textarea id="testbox" rows="1" cols="10"></textarea>
-<button type="button" onclick="test()">test</button>
-<script>
-function test(){
-    m = document.getElementByUd("testbox").body;
-        fetch("localhost:67/move",{
-            method: "POST",
-            body: JSON.stringify({
-            move: m
-            }),
-            headers: {
-                "Content-type": "application/json; charset=UTF-8"  
-            }
-        });
+  <h1>game-service test</h1>
+
+  <div>
+    <label>Player 1 <input id="player1" type="text" value="y" size="12"></label>
+    <label>Player 2 <input id="player2" type="text" value="z" size="12"></label>
+    <button id="create" type="button">Create game</button>
+  </div>
+
+  <div>
+    <label>Game ID <input id="gameId" type="text" size="32"></label>
+    <label>Token <input id="token" type="text" size="40"></label>
+    <button id="connect" type="button">Connect</button>
+  </div>
+
+  <div>
+    <p>Game credentials</p>
+    <pre id="credentials"></pre>
+  </div>
+
+  <div>
+    <label>Move (UCI) <input id="move" type="text" placeholder="e2e4"></label>
+    <button id="send" type="button" disabled>Send move</button>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script>
+    const logEl = document.getElementById("log");
+    const player1Input = document.getElementById("player1");
+    const player2Input = document.getElementById("player2");
+    const gameIdInput = document.getElementById("gameId");
+    const tokenInput = document.getElementById("token");
+    const credentialsInput = document.getElementById("credentials");
+    const moveInput = document.getElementById("move");
+    const createBtn = document.getElementById("create");
+    const connectBtn = document.getElementById("connect");
+    const sendBtn = document.getElementById("send");
+    let ws = null;
+
+    function log(message) {
+      logEl.textContent += message + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
     }
-</script>
-<body>
+
+    createBtn.addEventListener("click", async () => {
+      const p1 = player1Input.value.trim();
+      const p2 = player2Input.value.trim();
+      if (!p1 || !p2) {
+        log("Enter both player IDs to create a game.");
+        return;
+      }
+
+      try {
+        const resp = await fetch("/games", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "blitz",
+            players: [
+              { id: p1, rating: 1500 },
+              { id: p2, rating: 1540 },
+            ],
+          }),
+        });
+        const body = await resp.json();
+        if (!resp.ok) {
+          throw new Error(body.error || ("HTTP " + resp.status));
+        }
+        gameIdInput.value = body.gameId;
+        tokenInput.value = body.tokens[p1] || "";
+        credentialsInput.textContent = [
+          "gameId: " + body.gameId,
+          p1 + ": " + body.tokens[p1],
+          p2 + ": " + body.tokens[p2],
+        ].join("\n");
+        log("created game for " + p1 + " and " + p2);
+        log("copied credentials to the Game credentials box.");
+        log(JSON.stringify(body));
+      } catch (err) {
+        log("create game failed: " + err.message);
+      }
+    });
+
+    connectBtn.addEventListener("click", () => {
+      if (ws) {
+        ws.close();
+        return;
+      }
+
+      const gameId = gameIdInput.value.trim();
+      const token = tokenInput.value.trim();
+      if (!gameId || !token) {
+        log("Enter a game ID and token.");
+        return;
+      }
+
+      const scheme = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(scheme + "://" + location.host + "/ws");
+
+      ws.addEventListener("open", () => {
+        log("connected");
+        connectBtn.textContent = "Disconnect";
+        ws.send(JSON.stringify({ type: "join_game", gameId, token }));
+      });
+
+      ws.addEventListener("message", (event) => {
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          log("raw: " + event.data);
+          return;
+        }
+        if (msg.type === "waiting") {
+          log("waiting for the other player...");
+        }
+        if (msg.type === "started") {
+          log("you are " + msg.color);
+          sendBtn.disabled = false;
+          moveInput.focus();
+        }
+        log(JSON.stringify(msg));
+      });
+
+      ws.addEventListener("close", () => {
+        log("disconnected");
+        ws = null;
+        connectBtn.textContent = "Connect";
+        sendBtn.disabled = true;
+      });
+
+      ws.addEventListener("error", () => {
+        log("websocket error");
+      });
+    });
+
+    sendBtn.addEventListener("click", () => {
+      const move = moveInput.value.trim();
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        log("not connected");
+        return;
+      }
+      if (!move) {
+        return;
+      }
+      ws.send(JSON.stringify({ type: "move", move }));
+      moveInput.value = "";
+      moveInput.focus();
+    });
+
+    moveInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !sendBtn.disabled) {
+        sendBtn.click();
+      }
+    });
+  </script>
+</body>
 </html>

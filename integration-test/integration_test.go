@@ -23,9 +23,19 @@ type joinGameMessage struct {
 	Token  string `json:"token"`
 }
 
+type gameStatus struct {
+	Turn     string `json:"turn"`
+	LastMove string `json:"lastMove"`
+	FEN      string `json:"fen"`
+	Outcome  string `json:"outcome"`
+	Method   string `json:"method"`
+}
+
 type serverMessage struct {
-	Type  string `json:"type"`
-	Error string `json:"error"`
+	Type   string      `json:"type"`
+	Error  string      `json:"error"`
+	Color  string      `json:"color"`
+	Status *gameStatus `json:"status"`
 }
 
 func TestMatchmakingClientCreatesGameAndPlayersJoin(t *testing.T) {
@@ -44,18 +54,38 @@ func TestMatchmakingClientCreatesGameAndPlayersJoin(t *testing.T) {
 		t.Fatalf("unexpected game response: %+v", g)
 	}
 
-	for _, id := range []string{"y", "z"} {
-		conn := dialWS(t, srv.URL)
-		defer conn.Close()
-		writeJoin(t, conn, g.ID, g.Tokens[id])
-		expectType(t, conn, "joined")
+	first := dialWS(t, srv.URL)
+	defer first.Close()
+	writeJoin(t, first, g.ID, g.Tokens["y"])
+	expectType(t, first, "waiting")
+
+	second := dialWS(t, srv.URL)
+	defer second.Close()
+	writeJoin(t, second, g.ID, g.Tokens["z"])
+	firstMsg := expectType(t, first, "started")
+	secondMsg := expectType(t, second, "started")
+
+	if firstMsg.Color == "" || secondMsg.Color == "" || firstMsg.Color == secondMsg.Color {
+		t.Fatalf("colors = %q, %q; want distinct non-empty colors", firstMsg.Color, secondMsg.Color)
+	}
+	if _, ok := map[string]bool{"white": true, "black": true}[firstMsg.Color]; !ok {
+		t.Fatalf("first color = %q, want white or black", firstMsg.Color)
+	}
+	if firstMsg.Status == nil || secondMsg.Status == nil {
+		t.Fatalf("started messages missing status: first=%+v second=%+v", firstMsg, secondMsg)
+	}
+	if firstMsg.Status.Turn != "white" || firstMsg.Status.FEN == "" || firstMsg.Status.Outcome != "*" {
+		t.Fatalf("initial status = %+v", firstMsg.Status)
 	}
 
 	// A player who has joined can reconnect with the same token.
 	reconnect := dialWS(t, srv.URL)
 	defer reconnect.Close()
 	writeJoin(t, reconnect, g.ID, g.Tokens["y"])
-	expectType(t, reconnect, "joined")
+	reconnectMsg := expectType(t, reconnect, "started")
+	if reconnectMsg.Color != firstMsg.Color {
+		t.Fatalf("reconnect color = %q, want %q", reconnectMsg.Color, firstMsg.Color)
+	}
 
 	// A wrong token gets an error and the connection is closed.
 	wrong := dialWS(t, srv.URL)
@@ -144,15 +174,23 @@ func TestJoinedTokenCanReconnectAfterExpiry(t *testing.T) {
 	}
 	first := dialWS(t, srv.URL)
 	writeJoin(t, first, g.ID, g.Tokens["y"])
-	expectType(t, first, "joined")
+	expectType(t, first, "waiting")
+	secondPlayer := dialWS(t, srv.URL)
+	writeJoin(t, secondPlayer, g.ID, g.Tokens["z"])
+	firstStarted := expectType(t, first, "started")
+	expectType(t, secondPlayer, "started")
 	first.Close()
+	secondPlayer.Close()
 
 	time.Sleep(3 * ttl)
 
-	second := dialWS(t, srv.URL)
-	defer second.Close()
-	writeJoin(t, second, g.ID, g.Tokens["y"])
-	expectType(t, second, "joined")
+	reconnect := dialWS(t, srv.URL)
+	defer reconnect.Close()
+	writeJoin(t, reconnect, g.ID, g.Tokens["y"])
+	reconnectMsg := expectType(t, reconnect, "started")
+	if reconnectMsg.Color != firstStarted.Color {
+		t.Fatalf("reconnect color = %q, want %q", reconnectMsg.Color, firstStarted.Color)
+	}
 }
 
 func dialWS(t *testing.T, httpURL string) *websocket.Conn {
@@ -189,10 +227,11 @@ func readMessage(t *testing.T, conn *websocket.Conn) serverMessage {
 	return msg
 }
 
-func expectType(t *testing.T, conn *websocket.Conn, want string) {
+func expectType(t *testing.T, conn *websocket.Conn, want string) serverMessage {
 	t.Helper()
 	msg := readMessage(t, conn)
 	if msg.Type != want {
 		t.Fatalf("message = %+v, want type %q", msg, want)
 	}
+	return msg
 }

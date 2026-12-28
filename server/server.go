@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/M7011E-org/game-service/game"
 	"github.com/gorilla/websocket"
 )
 
@@ -45,14 +46,22 @@ type createGameResponse struct {
 type tokenState struct {
 	gameID    string
 	playerID  string
+	player    *game.Player
 	expiresAt time.Time
 	joined    bool
+}
+
+type gameSession struct {
+	game    *game.Kubechess
+	players [2]*game.Player
+	conns   map[*clientConn]struct{}
+	started bool
 }
 
 type service struct {
 	ttl    time.Duration
 	mu     sync.Mutex
-	games  map[string]struct{}
+	games  map[string]*gameSession
 	tokens map[string]*tokenState
 }
 
@@ -64,7 +73,7 @@ func NewHandler(tokenTTL time.Duration) http.Handler {
 	}
 	s := &service{
 		ttl:    tokenTTL,
-		games:  make(map[string]struct{}),
+		games:  make(map[string]*gameSession),
 		tokens: make(map[string]*tokenState),
 	}
 	mux := http.NewServeMux()
@@ -97,21 +106,40 @@ func (s *service) handleCreateGame(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create game"})
 		return
 	}
+	players := make([]*game.Player, len(req.Players))
+	for i, p := range req.Players {
+		players[i] = game.NewPlayer(p.ID)
+	}
+	match, err := game.NewKubeChess(players)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
 	tokens := make(map[string]string, len(req.Players))
 	states := make(map[string]*tokenState, len(req.Players))
 	expiresAt := time.Now().Add(s.ttl)
-	for _, p := range req.Players {
+	for i, p := range req.Players {
 		token, err := randomValue(32)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create game"})
 			return
 		}
 		tokens[p.ID] = token
-		states[token] = &tokenState{gameID: gameID, playerID: p.ID, expiresAt: expiresAt}
+		states[token] = &tokenState{
+			gameID:    gameID,
+			playerID:  p.ID,
+			player:    players[i],
+			expiresAt: expiresAt,
+		}
 	}
 
 	s.mu.Lock()
-	s.games[gameID] = struct{}{}
+	s.games[gameID] = &gameSession{
+		game:    match,
+		players: [2]*game.Player{players[0], players[1]},
+		conns:   make(map[*clientConn]struct{}),
+	}
 	for token, state := range states {
 		s.tokens[token] = state
 	}
@@ -141,30 +169,148 @@ func validateCreateGame(req createGameRequest) error {
 	return nil
 }
 
-func (s *service) join(gameID, token string) error {
+func (s *service) join(gameID, token string) (*gameSession, *game.Player, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state, ok := s.tokens[token]
 	if !ok || state.gameID != gameID {
-		return errInvalidToken
+		return nil, nil, errInvalidToken
 	}
 	if !state.joined && !time.Now().Before(state.expiresAt) {
 		delete(s.tokens, token)
-		return errTokenExpired
+		return nil, nil, errTokenExpired
+	}
+	session, ok := s.games[gameID]
+	if !ok {
+		return nil, nil, errInvalidGame
 	}
 	state.joined = true
-	return nil
+	return session, state.player, nil
 }
 
 type clientMessage struct {
 	Type   string `json:"type"`
 	GameID string `json:"gameId"`
 	Token  string `json:"token"`
+	Move   string `json:"move,omitempty"`
 }
 
 type serverMessage struct {
-	Type  string `json:"type"`
-	Error string `json:"error,omitempty"`
+	Type   string           `json:"type"`
+	Error  string           `json:"error,omitempty"`
+	Color  game.Color       `json:"color,omitempty"`
+	Status *game.GameStatus `json:"status,omitempty"`
+}
+
+type clientConn struct {
+	conn    *websocket.Conn
+	player  *game.Player
+	writeMu sync.Mutex
+}
+
+func (c *clientConn) writeJSON(v any) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeJSONLocked(v)
+}
+
+func (c *clientConn) writeJSONLocked(v any) error {
+	return c.conn.WriteJSON(v)
+}
+
+func (s *service) registerConnection(session *gameSession, cc *clientConn) error {
+	cc.writeMu.Lock()
+	s.mu.Lock()
+	session.conns[cc] = struct{}{}
+
+	if session.started {
+		s.mu.Unlock()
+		err := cc.writeJSONLocked(startedMessage(session, cc))
+		cc.writeMu.Unlock()
+		return err
+	}
+
+	bothConnected := true
+	for _, p := range session.players {
+		if !session.hasConnectionLocked(p) {
+			bothConnected = false
+			break
+		}
+	}
+	if !bothConnected {
+		s.mu.Unlock()
+		err := cc.writeJSONLocked(serverMessage{Type: "waiting"})
+		cc.writeMu.Unlock()
+		return err
+	}
+
+	if err := session.game.Start(); err != nil {
+		delete(session.conns, cc)
+		s.mu.Unlock()
+		cc.writeMu.Unlock()
+		return err
+	}
+	session.started = true
+	conns := make([]*clientConn, 0, len(session.conns))
+	for c := range session.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	cc.writeMu.Unlock()
+
+	s.sendStarted(session, conns)
+	return nil
+}
+
+func (s *service) removeConnection(session *gameSession, cc *clientConn) {
+	s.mu.Lock()
+	delete(session.conns, cc)
+	s.mu.Unlock()
+}
+
+func (g *gameSession) hasConnectionLocked(player *game.Player) bool {
+	for cc := range g.conns {
+		if cc.player == player {
+			return true
+		}
+	}
+	return false
+}
+
+func startedMessage(session *gameSession, cc *clientConn) serverMessage {
+	color, _ := session.game.ColorOf(cc.player)
+	status := session.game.Status()
+	return serverMessage{
+		Type:   "started",
+		Color:  color,
+		Status: &status,
+	}
+}
+
+func (s *service) sendStarted(session *gameSession, conns []*clientConn) {
+	for _, cc := range conns {
+		if err := cc.writeJSON(startedMessage(session, cc)); err != nil {
+			log.Printf("write websocket error: %v", err)
+			_ = cc.conn.Close()
+		}
+	}
+}
+
+func (s *service) broadcastStatus(session *gameSession, status game.GameStatus) {
+	s.mu.Lock()
+	conns := make([]*clientConn, 0, len(session.conns))
+	for cc := range session.conns {
+		conns = append(conns, cc)
+	}
+	s.mu.Unlock()
+
+	msg := serverMessage{Type: "status", Status: &status}
+	for _, cc := range conns {
+		if err := cc.writeJSON(msg); err != nil {
+			log.Printf("write websocket error: %v", err)
+			_ = cc.conn.Close()
+		}
+	}
 }
 
 var upgrader = websocket.Upgrader{
@@ -189,18 +335,40 @@ func (s *service) handleWS(w http.ResponseWriter, r *http.Request) {
 		reject(conn, "first message must be join_game")
 		return
 	}
-	if err := s.join(msg.GameID, msg.Token); err != nil {
+	session, player, err := s.join(msg.GameID, msg.Token)
+	if err != nil {
 		reject(conn, err.Error())
 		return
 	}
-	if err := conn.WriteJSON(serverMessage{Type: "joined"}); err != nil {
+
+	cc := &clientConn{conn: conn, player: player}
+	if err := s.registerConnection(session, cc); err != nil {
+		log.Printf("register websocket: %v", err)
+		s.removeConnection(session, cc)
 		return
 	}
+	defer s.removeConnection(session, cc)
 
-	// Keep the connection open until the client disconnects.
 	for {
-		if _, _, err := conn.ReadMessage(); err != nil {
+		var msg clientMessage
+		if err := conn.ReadJSON(&msg); err != nil {
 			return
+		}
+
+		switch msg.Type {
+		case "move":
+			status, err := session.game.Move(player, msg.Move)
+			if err != nil {
+				if err := cc.writeJSON(serverMessage{Type: "error", Error: err.Error()}); err != nil {
+					return
+				}
+				continue
+			}
+			s.broadcastStatus(session, status)
+		default:
+			if err := cc.writeJSON(serverMessage{Type: "error", Error: "unknown message type"}); err != nil {
+				return
+			}
 		}
 	}
 }
