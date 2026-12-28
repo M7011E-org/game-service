@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 
 	"encoding/json"
 
@@ -26,6 +27,7 @@ func authorized(user string) bool{
 	return true;
 }
 type Kubechess struct {
+	mu sync.Mutex
 	white *Player
 	black *Player
 	game *chess.Game
@@ -38,11 +40,14 @@ func NewKubeChess() *Kubechess {
 }
 
 func (c Kubechess) move(s string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 }
 
-func (c Kubechess) gameStatus()
-{
+func (c Kubechess) gameStatus() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 }
 
@@ -73,6 +78,7 @@ add config? (port, path to other services, etc.)
 var serverStatus ServerStatus
 
 func main() {
+	kchess = NewKubeChess()
 	serverStatus.running = "starting"
 	http.HandleFunc("/",metaHandler);
 	http.HandleFunc("/ws",wsHandler)
@@ -93,8 +99,7 @@ var upgrader = websocket.Upgrader{
     WriteBufferSize: 1024,
 }
 
-func wsHandler(w http.ResponseWriter, r *http.Request)
-{
+func wsHandler(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
     if err != nil {
         log.Println(err)
@@ -109,8 +114,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request)
     	}
 		sendMType := websocket.TextMessage
 		sendM := "Message"
-		if mtype == websocket.TextMessage
-		{
+		if mtype == websocket.TextMessage {
 
 		}
 		//make reply
@@ -123,24 +127,32 @@ func wsHandler(w http.ResponseWriter, r *http.Request)
 }
 
 type MessageFromClient struct {
-	PlayTurn string
+	Move string
 	Request string
 }
 type MessageToClient struct {
-	err string
-	
+	Err string
+	MoveErr string
 }
 
-func handleWSMessage(m string)
-{
+func handleWSMessage(m string) {
 	sendMType := websocket.TextMessage
 	sendM := ""
 	var decodedMessage MessageFromClient
 	decodedMessage.PlayTurn = ""
 	decodedMessage.Request = ""
 	err := json.Unmarshal(m, &decodedMessage)
-	if PlayTurn != "" {}
-	if Request != "" {}
+	if Move != "" {
+
+	}
+	switch Request 
+	{
+	case "board":
+		//sendM := kchess.game....
+	case "status":
+		sendM := kchess.gameStatus
+	default:
+	}
 	return sendMType, sendM
 }
 
